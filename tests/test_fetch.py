@@ -227,6 +227,70 @@ class FetchDataTest(unittest.TestCase):
         self.assertIn("data/x.csv", inv["files"])
 
 
+    def test_fetch_reports_git_stderr(self) -> None:
+        root = make_repo(
+            self.tmp,
+            {"d": toy_job(data_branches=["b1"])},
+            config_toml='[data]\nallowed_branches = ["b1"]\n',
+        )
+        with mock.patch(
+            "reprojob.fetch.subprocess.run",
+            side_effect=subprocess.CalledProcessError(
+                128, ["git", "fetch"], stderr="fatal: remote unavailable"
+            ),
+        ):
+            with self.assertRaisesRegex(run_mod.JobError, "remote unavailable"):
+                fetch_mod.fetch("d", root)
+
+    def test_fetch_reports_git_timeout(self) -> None:
+        root = make_repo(
+            self.tmp,
+            {"d": toy_job(data_branches=["b1"])},
+            config_toml='[data]\nallowed_branches = ["b1"]\n',
+        )
+        with mock.patch(
+            "reprojob.fetch.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(["git", "fetch"], 1),
+        ):
+            with self.assertRaisesRegex(run_mod.JobError, "git fetch timed out"):
+                fetch_mod.fetch("d", root)
+
+    def test_rev_parse_reports_git_timeout(self) -> None:
+        root = make_repo(
+            self.tmp,
+            {"d": toy_job(data_branches=["b1"])},
+            config_toml='[data]\nallowed_branches = ["b1"]\n',
+        )
+        with mock.patch(
+            "reprojob.fetch.subprocess.run",
+            side_effect=[
+                subprocess.CompletedProcess(["git", "fetch"], 0, stdout="", stderr=""),
+                subprocess.TimeoutExpired(["git", "rev-parse"], 1),
+            ],
+        ):
+            with self.assertRaisesRegex(run_mod.JobError, "git rev-parse timed out"):
+                fetch_mod.fetch("d", root)
+
+    def test_archive_timeout_cleans_staging(self) -> None:
+        data_root = self.tmp / "data-in"
+        dst = data_root / "b1"
+        real_popen = subprocess.Popen
+
+        def stalled_archive(cmd: list[str], *args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+            return real_popen(
+                [sys.executable, "-c", "import time; time.sleep(10)"],
+                *args, **kwargs,
+            )  # type: ignore[arg-type]
+
+        with (
+            mock.patch("reprojob.fetch.subprocess.Popen", side_effect=stalled_archive),
+            mock.patch.object(fetch_mod, "_GIT_TIMEOUT_SECONDS", 0.1),
+            self.assertRaisesRegex(run_mod.JobError, "git archive timed out"),
+        ):
+            fetch_mod._extract_archive_atomically(self.tmp, data_root, "b1", "a" * 40, dst)
+        self.assertFalse(dst.exists())
+        self.assertEqual(list(data_root.glob(".b1-tmp-*")), [])
+
     def test_inventory_failure_rolls_back_fetch(self) -> None:
         """Restore the previous snapshot, or leave the first fetch uninstalled."""
         real_replace = os.replace

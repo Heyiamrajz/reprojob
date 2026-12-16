@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -36,6 +37,7 @@ from reprojob.run import (
 )
 
 _COMMIT_HEX = re.compile(r"^[0-9a-f]{40}$")
+_GIT_TIMEOUT_SECONDS = 300
 
 
 def _git_env(token: str | None) -> dict[str, str]:
@@ -87,37 +89,56 @@ def _extract_archive_atomically(
     staging = Path(tempfile.mkdtemp(prefix=f".{dst.name}-tmp-", dir=dst.parent))
     tmp_inv: Path | None = None
     try:
-        proc = subprocess.Popen(
+        # Keep streaming stdout, but use a temporary file for stderr so a
+        # full error pipe cannot block git while stdout is being extracted.
+        with tempfile.TemporaryFile() as stderr_file, subprocess.Popen(
             ["git", *GIT_SAFE_OPTIONS, "-C", str(root), "archive", "--format=tar", commit],
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=stderr_file,
             env=git_env(),
-        )
-        assert proc.stdout is not None
-        tar_err: BaseException | None = None
-        try:
-            with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
-                tf.extractall(staging, filter="data")
-        except (tarfile.TarError, OSError) as exc:
-            tar_err = exc
-            proc.kill()
-        finally:
-            proc.stdout.close()
-        stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
-        if proc.stderr is not None:
-            proc.stderr.close()
-        rc = proc.wait()
+        ) as proc:
+            assert proc.stdout is not None
+            timed_out = threading.Event()
+
+            def kill_on_timeout() -> None:
+                if proc.poll() is None:
+                    timed_out.set()
+                    proc.kill()
+
+            timer = threading.Timer(_GIT_TIMEOUT_SECONDS, kill_on_timeout)
+            timer.start()
+            tar_err: BaseException | None = None
+            try:
+                try:
+                    with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+                        tf.extractall(staging, filter="data")
+                except (tarfile.TarError, OSError) as exc:
+                    tar_err = exc
+                    proc.kill()
+                finally:
+                    proc.stdout.close()
+                rc = proc.wait()
+            finally:
+                timer.cancel()
+                timer.join()
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            stderr_file.seek(0)
+            stderr_bytes = stderr_file.read()
+            if timed_out.is_set():
+                raise JobError(f"git archive timed out after {_GIT_TIMEOUT_SECONDS} seconds")
         if tar_err is not None:
             if rc != 0 and stderr_bytes:
-                raise subprocess.CalledProcessError(
-                    rc, proc.args, stderr=stderr_bytes.decode(errors="replace")
+                raise JobError(
+                    f"git archive failed (exit {rc}): {stderr_bytes.decode(errors='replace').strip()}"
                 ) from tar_err
             raise JobError(
                 f"unsafe or invalid data archive for {commit}: {tar_err}"
             ) from tar_err
         if rc != 0:
-            raise subprocess.CalledProcessError(
-                rc, proc.args, stderr=stderr_bytes.decode(errors="replace")
+            raise JobError(
+                f"git archive failed (exit {rc}): {stderr_bytes.decode(errors='replace').strip()}"
             )
         (staging / COMMIT_MARKER).write_text(commit + "\n", encoding="utf-8")
         inv = compute_data_inventory(staging, branch, commit)
@@ -160,6 +181,25 @@ def _extract_archive_atomically(
         raise
 
 
+def _run_git(args: list[str], action: str, env: dict[str, str]) -> str:
+    """Run a bounded Git operation and retain diagnostics on failure."""
+    try:
+        return subprocess.run(
+            args,
+            check=True,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            env=env,
+            timeout=_GIT_TIMEOUT_SECONDS,
+        ).stdout
+    except subprocess.TimeoutExpired as exc:
+        raise JobError(f"git {action} timed out after {_GIT_TIMEOUT_SECONDS} seconds") from exc
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip()
+        raise JobError(f"git {action} failed (exit {exc.returncode}): {detail}") from exc
+
+
 def fetch(
     job: str,
     root: Path,
@@ -200,7 +240,7 @@ def fetch(
             validate_branch_name(branch, "data_branches")
             remote_ref = cfg.data.refs.get(branch, f"refs/heads/{branch}")
             local_ref = f"{ref_prefix}/{branch}"
-            subprocess.run(
+            _run_git(
                 [
                     "git",
                     *GIT_SAFE_OPTIONS,
@@ -215,16 +255,14 @@ def fetch(
                     effective_remote,
                     f"+{remote_ref}:{local_ref}",
                 ],
-                check=True,
-                env=env,
+                "fetch",
+                env,
             )
-            commit = subprocess.run(
+            commit = _run_git(
                 ["git", *GIT_SAFE_OPTIONS, "-C", str(root), "rev-parse", f"{local_ref}^{{commit}}"],
-                check=True,
-                capture_output=True,
-                text=True,
-                env=env,
-            ).stdout.strip()
+                "rev-parse",
+                env,
+            ).strip()
             if not _COMMIT_HEX.fullmatch(commit):
                 raise JobError(f"resolved ref {local_ref!r} is not a 40-hex commit SHA: {commit!r}")
             dst = data_root / branch
